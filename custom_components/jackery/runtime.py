@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 from homeassistant.components.sensor import (
@@ -38,6 +39,14 @@ AVERAGE_SECONDS = 12 * 3600
 # Wait for a couple of cycles before showing an estimate.
 MIN_SECONDS = 3 * 3600
 MAX_GAP_SECONDS = 300
+
+
+def _is_old(data: dict) -> bool:
+    """Return whether polls have been failing, so readings are only being repeated."""
+    updated = data.get("last_updated")
+    return isinstance(updated, datetime) and datetime.now(timezone.utc) - updated > (
+        timedelta(seconds=MAX_GAP_SECONDS)
+    )
 
 
 class JackeryEstimatedRuntimeSensor(
@@ -119,5 +128,6 @@ class JackeryEstimatedRuntimeSensor(
             self.coordinator.last_update_success
             and is_cloud_online(data)
             and isinstance(power, (int, float))
+            and not _is_old(data)
         )
         self._last = (now, max(power, 0)) if usable else None

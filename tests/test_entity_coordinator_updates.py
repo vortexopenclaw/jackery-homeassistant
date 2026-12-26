@@ -952,6 +952,13 @@ class CoordinatorUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(min(last_day), 14.9)
         self.assertLess(max(last_day), 16.9)
 
+    def test_runtime_ignores_repeated_old_readings(self) -> None:
+        runtime = sys.modules[f"{TEST_PACKAGE}.runtime"]
+        now = datetime.now(dt_timezone.utc)
+        self.assertFalse(runtime._is_old({}))
+        self.assertFalse(runtime._is_old({"last_updated": now - timedelta(minutes=2)}))
+        self.assertTrue(runtime._is_old({"last_updated": now - timedelta(minutes=10)}))
+
     def test_runtime_scales_with_charge(self) -> None:
         full, half = self._estimated_runtime(24)[-1], self._estimated_runtime(24, battery=50)[-1]
         self.assertAlmostEqual(half, full / 2, delta=0.1)

@@ -717,6 +717,27 @@ class CloudStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.deleted, [])
 
 
+class UnloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unload_clears_offline_repairs(self) -> None:
+        hass = types.SimpleNamespace(
+            data={
+                "jackery": {
+                    "entry-1": {
+                        "api": types.SimpleNamespace(async_close=AsyncMock()),
+                        "devices": [{"devId": "device-1"}],
+                    }
+                }
+            },
+            config_entries=types.SimpleNamespace(
+                async_unload_platforms=AsyncMock(return_value=True)
+            ),
+        )
+        entry = types.SimpleNamespace(entry_id="entry-1")
+        with unittest.mock.patch.object(integration.ir, "async_delete_issue") as delete:
+            self.assertTrue(await integration.async_unload_entry(hass, entry))
+        delete.assert_called_once_with(hass, "jackery", "device_offline_device-1")
+
+
 class PlanServiceTests(unittest.IsolatedAsyncioTestCase):
     """Validate Transfer Switch plan CRUD service handlers."""
 

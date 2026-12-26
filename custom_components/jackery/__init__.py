@@ -595,6 +595,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         if entry_data is not None:
             await entry_data["api"].async_close()
+            # Raised again on the next poll if the device is still offline.
+            for device in entry_data.get("devices", []):
+                ir.async_delete_issue(hass, DOMAIN, _offline_issue_id(device["devId"]))
         if domain_data is not None:
             domain_data.pop(entry.entry_id, None)
 

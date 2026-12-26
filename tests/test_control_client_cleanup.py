@@ -623,6 +623,19 @@ class MqttSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(future.done())
         self.assertEqual(future.result()["hit"], True)
 
+    async def test_dispatch_survives_bad_messages_and_handler_errors(self) -> None:
+        """One bad message must not end the session's message loop."""
+        session = self._make_session()
+
+        def broken_handler(data):
+            raise KeyError("idx")
+
+        session.register_push_handler("SN", broken_handler)
+        for payload in (b"\xff", b"[1, 2]", b"null", b"not json"):
+            session._dispatch(types.SimpleNamespace(payload=payload))
+        with self.assertLogs(api._LOGGER, "ERROR"):
+            session._dispatch(types.SimpleNamespace(payload=b'{"deviceSn": "SN"}'))
+
     async def test_dispatch_ignores_message_when_matcher_does_not_match(self) -> None:
         """_dispatch must not resolve the future if matcher returns False."""
         session = self._make_session()

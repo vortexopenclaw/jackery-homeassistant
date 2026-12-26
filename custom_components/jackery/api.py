@@ -142,7 +142,9 @@ class JackeryMqttSession:
         """Route an incoming message to a pending future or a push handler."""
         try:
             data = json.loads(message.payload)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
             return
 
         if (
@@ -157,7 +159,11 @@ class JackeryMqttSession:
         device_sn = data.get("deviceSn", "")
         handler = self._push_handlers.get(device_sn)
         if handler is not None:
-            handler(data)
+            # An error here would otherwise end the session's message loop.
+            try:
+                handler(data)
+            except Exception:
+                _LOGGER.exception("Failed to handle a message from the device")
         else:
             _LOGGER.debug(
                 "MQTT push: deviceSn=%s actionId=%s",

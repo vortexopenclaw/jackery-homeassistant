@@ -751,15 +751,44 @@ class PlanServiceTests(unittest.IsolatedAsyncioTestCase):
         coordinator = hass.data["jackery"]["entry-1"]["coordinators"]["ts-1"]
         return hass, services, coordinator
 
+    async def test_plan_changes_survive_the_next_poll(self) -> None:
+        """Created plans must not vanish, and deleted ones must not come back."""
+        plan = {"tt": 1, "st": "01:00", "et": "02:00", "sw": 1, "lps": "1111111"}
+        _, services, coordinator = await self._setup_ts_with_services(
+            plans=[{**plan, "pid": "1"}]
+        )
+        api.JackeryAPI.plans_result = [{**plan, "pid": "1"}, {**plan, "pid": "2"}]
+        fields = {"type": "1", "start_time": "01:00", "end_time": "02:00", "days": "1111111"}
+        with unittest.mock.patch("asyncio.sleep", new_callable=AsyncMock):
+            await services["create_plan"](types.SimpleNamespace(data=fields))
+            polled = await coordinator.update_method()
+            self.assertEqual([p["pid"] for p in polled["_plans"]], ["1", "2"])
+
+            api.JackeryAPI.plans_result = []
+            for pid in ("1", "2"):
+                await services["delete_plan"](types.SimpleNamespace(data={"plan_id": pid}))
+        self.assertEqual((await coordinator.update_method())["_plans"], [])
+
+    async def test_invalid_plan_fields_are_rejected(self) -> None:
+        _, services, _ = await self._setup_ts_with_services()
+        with self.assertRaises(integration.HomeAssistantError):
+            await services["delete_plan"](types.SimpleNamespace(data={}))
+        self.assertEqual(api.JackeryAPI.delete_plan_calls, [])
+        good = {"type": "1", "start_time": "01:00", "end_time": "02:00", "days": "1111111"}
+        for bad in ({"type": "3"}, {"start_time": "25:00"}, {"end_time": "2"}, {"days": "1111"}):
+            with self.subTest(bad=bad), self.assertRaises(integration.HomeAssistantError):
+                await services["create_plan"](types.SimpleNamespace(data={**good, **bad}))
+        self.assertEqual(api.JackeryAPI.create_plan_calls, [])
+
     async def test_create_plan_sends_correct_command(self) -> None:
         """create_plan must build the right plan dict and call the API."""
         _, services, _ = await self._setup_ts_with_services()
         call = types.SimpleNamespace(data={
-            "type": 0,
+            "type": 2,
             "start_time": "22:00",
             "end_time": "06:00",
             "enabled": True,
-            "days": 127,
+            "days": "1111111",
         })
 
         with unittest.mock.patch("asyncio.sleep", new_callable=AsyncMock):
@@ -768,11 +797,11 @@ class PlanServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(api.JackeryAPI.create_plan_calls), 1)
         _, dev_sn, plan = api.JackeryAPI.create_plan_calls[0]
         self.assertEqual(dev_sn, "ts-sn")
-        self.assertEqual(plan["tt"], 0)
+        self.assertEqual(plan["tt"], 2)
         self.assertEqual(plan["st"], "22:00")
         self.assertEqual(plan["et"], "06:00")
         self.assertEqual(plan["sw"], 1)
-        self.assertEqual(plan["lps"], 127)
+        self.assertEqual(plan["lps"], "1111111")
         self.assertIn("pid", plan)
 
     async def test_update_plan_merges_fields_and_patches_coordinator(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -84,6 +85,22 @@ def _sync_offline_issue(
     )
 
 
+async def _preload_caches(
+    api: JackeryAPI, device_sn: str, plan_cache: dict, circuit_cache: dict
+) -> None:
+    """Fetch plans and circuits so their entities exist from the start."""
+    try:
+        plan_cache["plans"] = await api.async_query_transfer_switch_plans(device_sn) or []
+    except Exception:
+        _LOGGER.debug("Initial plan query failed for %s, will retry", device_sn)
+    try:
+        circuit_cache["circuits"] = (
+            await api.async_query_transfer_switch_circuits(device_sn) or []
+        )
+    except Exception:
+        _LOGGER.debug("Initial circuit query failed for %s, will retry", device_sn)
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up the Jackery integration."""
     # For config flow based integrations, this function should return True
@@ -114,6 +131,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not devices:
         _LOGGER.warning("No Jackery devices found for this account.")
+
+    plan_caches: dict[str, dict[str, list[dict]]] = {}
 
     # Build set of all property keys that have known entity descriptors for
     # unknown-property detection after first coordinator refresh.
@@ -147,6 +166,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # coordinator update so plan entities always have data.
         plan_cache: dict[str, list[dict]] = {"plans": []}
         circuit_cache: dict[str, list[dict]] = {"circuits": []}
+        plan_caches[device_id] = plan_cache
+        # Mutable, because the first refresh can reveal an unlisted Transfer Switch.
+        is_box = [is_transfer_switch]
 
         # A DNS/HTTP blip should keep entities available (showing last values)
         # instead of greying out the whole device on a single failed poll.
@@ -165,7 +187,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             dev_id=device_id,
             dev_name=device_name,
             dev_sn=device_sn,
-            is_box=is_transfer_switch,
+            _is_box=is_box,
             _counter=plan_poll_counter,
             _cir_counter=circuit_poll_counter,
             _plan_cache=plan_cache,
@@ -213,7 +235,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     raise UpdateFailed(f"Error communicating with API: {err}") from err
 
-            if is_box:
+            if _is_box[0]:
                 # Skip live MQTT queries while the HTTP path is failing The
                 # cached plans/circuits are still injected below.
                 if not stale:
@@ -308,24 +330,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Pre-seed plan and circuit caches before first coordinator refresh
         # so entities are created on the initial setup pass.
         if is_transfer_switch and device_sn:
-            try:
-                plans = await api.async_query_transfer_switch_plans(device_sn)
-                if plans:
-                    plan_cache["plans"] = plans
-                    _LOGGER.debug("Pre-loaded %d plans for %s", len(plans), device_sn)
-                else:
-                    _LOGGER.debug("Initial plan query returned empty for %s", device_sn)
-            except Exception:
-                _LOGGER.debug("Initial plan query failed for %s, will retry", device_sn)
-            try:
-                circuits = await api.async_query_transfer_switch_circuits(device_sn)
-                if circuits:
-                    circuit_cache["circuits"] = circuits
-                    _LOGGER.debug("Pre-loaded %d circuits for %s", len(circuits), device_sn)
-                else:
-                    _LOGGER.debug("Initial circuit query returned empty for %s", device_sn)
-            except Exception:
-                _LOGGER.debug("Initial circuit query failed for %s, will retry", device_sn)
+            await _preload_caches(api, device_sn, plan_cache, circuit_cache)
 
         coordinator = DataUpdateCoordinator(
             hass,
@@ -340,7 +345,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if coordinator.data:
             # Re-check after first refresh in case modelCode was unrecognised.
             if not is_transfer_switch and is_transfer_switch_device(device, coordinator.data):
-                is_transfer_switch = True
+                is_transfer_switch = is_box[0] = True
+                if device_sn:
+                    await _preload_caches(api, device_sn, plan_cache, circuit_cache)
+                coordinator.data = {
+                    **coordinator.data,
+                    "_plans": plan_cache["plans"],
+                    "_circuits": circuit_cache["circuits"],
+                }
                 _LOGGER.info(
                     "Device %s (modelCode=%s) reclassified as Transfer Switch "
                     "based on reported properties - modelCode list may need updating.",
@@ -383,6 +395,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "api": api,
         "coordinators": coordinators,
         "devices": devices,
+        "plan_caches": plan_caches,
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -460,24 +473,57 @@ def _make_circuit_push_handler(circuit_cache: dict, coordinator) -> callable:
     return _handle
 
 
-def _find_transfer_switch(hass: HomeAssistant) -> tuple[JackeryAPI, str, str] | None:
-    """Find the first Transfer Switch device across all config entries."""
+def _find_transfer_switch(hass: HomeAssistant, pid: object = None) -> tuple:
+    """Return (api, device, coordinator, plan cache) for a Transfer Switch.
+
+    With ``pid``, only a Transfer Switch that has that plan matches.
+    """
     for entry_data in hass.data.get(DOMAIN, {}).values():
         if not isinstance(entry_data, dict):
             continue
-        api = entry_data.get("api")
         for device in entry_data.get("devices", []):
-            if device.get("modelCode") == 2001:
-                return api, device["devId"], device["devSn"]
-    return None
+            coordinator = entry_data["coordinators"].get(device["devId"])
+            cache = entry_data["plan_caches"].get(device["devId"])
+            if coordinator is None or "_plans" not in (coordinator.data or {}):
+                continue
+            if pid is None or any(
+                str(plan.get("pid")) == str(pid) for plan in cache["plans"]
+            ):
+                return entry_data["api"], device, coordinator, cache
+    if pid is None:
+        raise HomeAssistantError("No Transfer Switch found")
+    raise HomeAssistantError(f"Plan {pid} not found")
+
+
+def _plan_fields(data: dict, required: bool = False) -> dict:
+    """Check service fields and return them under the device's names."""
+    checks = {
+        "type": ("tt", r"[12]", "1 (charge) or 2 (discharge)"),
+        "start_time": ("st", r"(?:[01]\d|2[0-3]):[0-5]\d", "a time like 14:00"),
+        "end_time": ("et", r"(?:[01]\d|2[0-3]):[0-5]\d", "a time like 14:00"),
+        "days": ("lps", r"[01]{7}", "7 digits for Mon-Sun, like 1111100"),
+    }
+    fields: dict[str, object] = {}
+    for name, (key, pattern, hint) in checks.items():
+        if name not in data and not required:
+            continue
+        value = str(data.get(name, ""))
+        if re.fullmatch(pattern, value) is None:
+            raise HomeAssistantError(f"{name} must be {hint}")
+        fields[key] = int(value) if name == "type" else value
+    if "enabled" in data:
+        fields["sw"] = 1 if data["enabled"] else 0
+    return fields
 
 
 def _register_plan_services(hass: HomeAssistant) -> None:
     """Register jackery.create_plan, jackery.update_plan, jackery.delete_plan."""
     _LOGGER.info("Registering plan CRUD services")
 
-    async def _refresh_plans_now(api: JackeryAPI, dev_sn: str) -> None:
-        """Query fresh plans from device and push into coordinator data."""
+    async def _refresh_plans_now(
+        api: JackeryAPI, dev_sn: str, coordinator, cache: dict
+    ) -> None:
+        """Query fresh plans and store them for the next polls too."""
         # Give the device time to finish processing the CRUD command
         await asyncio.sleep(2)
         try:
@@ -485,97 +531,59 @@ def _register_plan_services(hass: HomeAssistant) -> None:
         except Exception:
             _LOGGER.debug("Post-CRUD plan refresh failed for %s", dev_sn)
             plans = None
-        if not plans:
+        if plans:
+            cache["plans"] = plans
+        else:
+            # Also what a failed query returns, so it can't be read as "no plans".
             _LOGGER.debug("Post-CRUD plan query returned empty for %s, keeping cached data", dev_sn)
-            return
-        for entry_data in hass.data.get(DOMAIN, {}).values():
-            if not isinstance(entry_data, dict):
-                continue
-            for coordinator in entry_data.get("coordinators", {}).values():
-                if coordinator.data and coordinator.data.get("_plans") is not None:
-                    new_data = dict(coordinator.data)
-                    new_data["_plans"] = plans
-                    coordinator.async_set_updated_data(new_data)
+        coordinator.async_set_updated_data(
+            {**(coordinator.data or {}), "_plans": cache["plans"]}
+        )
 
     async def _handle_create_plan(call: ServiceCall) -> None:
         _LOGGER.info("create_plan service called with: %s", call.data)
-        result = _find_transfer_switch(hass)
-        if result is None:
-            raise HomeAssistantError("No Transfer Switch found")
-        api, dev_id, dev_sn = result
-
         plan = {
             "pid": str(int(time.time())),
-            "tt": int(call.data["type"]),
-            "st": call.data["start_time"],
-            "et": call.data["end_time"],
-            "sw": 1 if call.data.get("enabled", True) else 0,
-            "lps": call.data["days"],
+            "sw": 1,
+            **_plan_fields(call.data, required=True),
         }
-        await api.async_create_transfer_switch_plan(dev_id, dev_sn, plan)
-        await _refresh_plans_now(api, dev_sn)
+        api, device, coordinator, cache = _find_transfer_switch(hass)
+        await api.async_create_transfer_switch_plan(
+            device["devId"], device["devSn"], plan
+        )
+        await _refresh_plans_now(api, device["devSn"], coordinator, cache)
 
     async def _handle_update_plan(call: ServiceCall) -> None:
         _LOGGER.info("update_plan service called with: %s", call.data)
-        result = _find_transfer_switch(hass)
-        if result is None:
-            raise HomeAssistantError("No Transfer Switch found")
-        api, dev_id, dev_sn = result
+        pid = call.data.get("plan_id", "")
+        changes = _plan_fields(call.data)
+        api, device, coordinator, cache = _find_transfer_switch(hass, pid)
+        existing = next(p for p in cache["plans"] if str(p.get("pid")) == str(pid))
 
-        pid = call.data["plan_id"]
-
-        # Find existing plan in coordinator data so we send a full plan dict
-        existing_plan = None
-        coordinator = None
-        for entry_data in hass.data.get(DOMAIN, {}).values():
-            if not isinstance(entry_data, dict):
-                continue
-            for coord in entry_data.get("coordinators", {}).values():
-                if coord.data and coord.data.get("_plans") is not None:
-                    for p in coord.data["_plans"]:
-                        if str(p.get("pid")) == str(pid):
-                            existing_plan = p
-                            coordinator = coord
-                            break
-
-        if existing_plan is None:
-            raise HomeAssistantError(f"Plan {pid} not found in coordinator data")
-
-        # Start from full existing plan, apply requested changes
-        plan = dict(existing_plan)
-        if "type" in call.data:
-            plan["tt"] = int(call.data["type"])
-        if "start_time" in call.data:
-            plan["st"] = call.data["start_time"]
-        if "end_time" in call.data:
-            plan["et"] = call.data["end_time"]
-        if "enabled" in call.data:
-            plan["sw"] = 1 if call.data["enabled"] else 0
-        if "days" in call.data:
-            plan["lps"] = call.data["days"]
-
-        await api.async_update_transfer_switch_plan(dev_id, dev_sn, plan)
-
-        # Optimistic update: patch coordinator data in place
-        if coordinator is not None:
-            for p in coordinator.data.get("_plans", []):
-                if str(p.get("pid")) == str(pid):
-                    p.update(plan)
-                    break
-            coordinator.async_set_updated_data(coordinator.data)
+        # The device needs the full plan, not just the changed fields.
+        await api.async_update_transfer_switch_plan(
+            device["devId"], device["devSn"], {**existing, **changes}
+        )
+        existing.update(changes)
+        coordinator.async_set_updated_data(
+            {**coordinator.data, "_plans": cache["plans"]}
+        )
 
     async def _handle_delete_plan(call: ServiceCall) -> None:
         _LOGGER.info("delete_plan service called with: %s", call.data)
-        result = _find_transfer_switch(hass)
-        if result is None:
-            raise HomeAssistantError("No Transfer Switch found")
-        api, dev_id, dev_sn = result
-        _LOGGER.info("Deleting plan %s on device %s", call.data["plan_id"], dev_sn)
-
+        pid = call.data.get("plan_id")
+        if not pid:
+            raise HomeAssistantError("plan_id is required")
+        try:
+            api, device, coordinator, cache = _find_transfer_switch(hass, pid)
+        except HomeAssistantError:
+            # The plan may exist on the device without being loaded here yet.
+            api, device, coordinator, cache = _find_transfer_switch(hass)
         await api.async_delete_transfer_switch_plan(
-            dev_id, dev_sn, call.data["plan_id"],
+            device["devId"], device["devSn"], pid
         )
-        await _refresh_plans_now(api, dev_sn)
+        cache["plans"] = [p for p in cache["plans"] if str(p.get("pid")) != str(pid)]
+        await _refresh_plans_now(api, device["devSn"], coordinator, cache)
 
     hass.services.async_register(DOMAIN, "create_plan", _handle_create_plan)
     hass.services.async_register(DOMAIN, "update_plan", _handle_update_plan)

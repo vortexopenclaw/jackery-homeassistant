@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.sensor import (
     RestoreSensor,
@@ -38,6 +39,14 @@ def supported_energy_keys(properties: dict | None, device_info: dict) -> tuple[s
     if is_transfer_switch_device(device_info, properties):
         return ()
     return supported_keys(properties, tuple(ENERGY_SENSORS))
+
+
+def _is_old(data: dict) -> bool:
+    """Return whether polls have been failing, so readings are only being repeated."""
+    updated = data.get("last_updated")
+    return isinstance(updated, datetime) and datetime.now(timezone.utc) - updated > (
+        timedelta(seconds=MAX_GAP_SECONDS)
+    )
 
 
 class JackeryEnergySensor(
@@ -99,5 +108,6 @@ class JackeryEnergySensor(
             self.coordinator.last_update_success
             and is_cloud_online(data)
             and isinstance(power, (int, float))
+            and not _is_old(data)
         )
         self._last = (now, max(power, 0)) if usable else None

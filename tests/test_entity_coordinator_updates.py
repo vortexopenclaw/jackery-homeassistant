@@ -423,6 +423,13 @@ class EnergySensorTests(unittest.TestCase):
     def test_gaps_are_not_guessed(self) -> None:
         self.assertEqual(self._run([(7200, {"op": 600})]), 0)
 
+    def test_repeated_old_readings_are_not_counted(self) -> None:
+        old = {
+            "op": 600,
+            "last_updated": datetime.now(dt_timezone.utc) - timedelta(minutes=10),
+        }
+        self.assertEqual(self._run([(60, old), (60, old), (60, old)]), 10)
+
     def test_offline_time_is_not_counted(self) -> None:
         offline = {"op": 600, "cloud_online": False}
         self.assertEqual(self._run([(60, offline), (60, offline), (60, offline)]), 10)
